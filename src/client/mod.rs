@@ -35,6 +35,7 @@ use crate::{
 mod channel_mapping;
 mod parse;
 mod receiver_report;
+mod reorder;
 
 /// Internal API, public for a benchmark only.
 #[doc(hidden)]
@@ -652,7 +653,8 @@ pub enum Transport {
     /// Sends RTP packets over UDP (experimental).
     ///
     /// This support is currently only suitable for a LAN for a couple reasons:
-    /// *   There's no reorder buffer, so out-of-order packets are all dropped.
+    /// *   Out-of-order packets are all dropped by default. See
+    ///     [`UdpTransportOptions::reorder_wait`].
     /// *   RTCP RRs (receiver reports) aren't sent by default, so servers won't
     ///     have the correct information to measure packet loss and pace packets
     ///     appropriately. See [`SessionOptions::receiver_reports`].
@@ -691,6 +693,7 @@ pub struct TcpTransportOptions;
 #[non_exhaustive]
 pub struct UdpTransportOptions {
     recv_buffer_size: Option<usize>,
+    reorder_wait: Option<std::time::Duration>,
 }
 
 impl UdpTransportOptions {
@@ -703,6 +706,16 @@ impl UdpTransportOptions {
     /// granted is logged at debug level.
     pub fn recv_buffer_size(mut self, bytes: usize) -> Self {
         self.recv_buffer_size = Some(bytes);
+        self
+    }
+
+    /// Puts RTP packets that arrive out of order back in order.
+    ///
+    /// Packets that arrive ahead of a missing one are held until it comes, for
+    /// at most `wait`; then it counts as lost. By default nothing is held, and
+    /// the packets that arrive late are dropped.
+    pub fn reorder_wait(mut self, wait: std::time::Duration) -> Self {
+        self.reorder_wait = Some(wait);
         self
     }
 
@@ -1101,6 +1114,56 @@ struct UdpSockets {
     rtp: UdpSocket,
     rtcp: UdpSocket,
     read_buf: crate::buf::MarkBuf,
+    reorder: Option<reorder::Reorder>,
+    /// Wakes the task when `reorder` gives up on a missing packet.
+    reorder_timer: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl UdpSockets {
+    /// Appends a datagram's bytes to `read_buf`, returning where they start.
+    fn append(&mut self, data: &[u8]) -> u64 {
+        let pos = self.read_buf.end();
+        let (a, b) = self.read_buf.spare_capacity(data.len());
+        let n = a.len().min(data.len());
+        a[..n].copy_from_slice(&data[..n]);
+        b[..data.len() - n].copy_from_slice(&data[n..]);
+        self.received(data.len());
+        pos
+    }
+
+    /// Marks the `n` bytes after the end of `read_buf` as a datagram's.
+    fn received(&mut self, n: usize) {
+        self.read_buf.advance_end(n);
+        self.read_buf.advance_unparsed(self.read_buf.end());
+    }
+
+    /// The next packet that has waited in `reorder`, or `Pending` with the
+    /// task to be woken when there is one without another arriving.
+    fn poll_reordered(&mut self, cx: &mut std::task::Context, stream_i: usize) -> Poll<StreamItem> {
+        let Some(reorder) = &mut self.reorder else {
+            return Poll::Pending;
+        };
+        loop {
+            if let Some((pkt_ctx, data)) = reorder.pop(tokio::time::Instant::now()) {
+                return Poll::Ready(StreamItem {
+                    pkt_ctx,
+                    stream_i,
+                    channel_type: ChannelType::Rtp,
+                    body_pos: self.append(&data),
+                    body_len: data.len() as u16,
+                });
+            }
+            let Some(deadline) = reorder.deadline() else {
+                return Poll::Pending;
+            };
+            if self.reorder_timer.deadline() != deadline {
+                self.reorder_timer.as_mut().reset(deadline);
+            }
+            if self.reorder_timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
+    }
 }
 
 /// Placeholder `Debug` impl to allow `UdpSockets` to be a field within a `#[derive(Debug)]` struct.
@@ -1942,6 +2005,8 @@ impl Session<Described> {
                         rtp: pair.rtp_socket,
                         rtcp: pair.rtcp_socket,
                         read_buf: crate::buf::MarkBuf::new(65536),
+                        reorder: udp_options.reorder_wait.map(reorder::Reorder::new),
+                        reorder_timer: Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
                     },
                 ))
             }
@@ -2945,30 +3010,57 @@ impl Session<Playing> {
 
         // Prioritize RTCP over RTP within a stream.
         for channel_type in [ChannelType::Rtcp, ChannelType::Rtp] {
-            let socket = match channel_type {
-                ChannelType::Rtcp => &udp_sockets.rtcp,
-                ChannelType::Rtp => &udp_sockets.rtp,
-            };
-            let body_pos = udp_sockets.read_buf.end();
-            match Self::poll_udp_recv(socket, cx, &mut udp_sockets.read_buf, conn_ctx, stream_ctx) {
-                Poll::Ready(Ok(n)) => {
-                    udp_sockets.read_buf.advance_end(usize::from(n));
-                    udp_sockets
-                        .read_buf
-                        .advance_unparsed(udp_sockets.read_buf.end());
-                    return Poll::Ready(Some(Ok(StreamItem {
-                        pkt_ctx: crate::PacketContext(crate::PacketContextInner::Udp {
-                            received: Instant::now(),
-                            received_wall: crate::WallTime::now(),
-                        }),
-                        stream_i: i,
-                        channel_type,
-                        body_pos,
-                        body_len: n,
-                    })));
+            loop {
+                if matches!(channel_type, ChannelType::Rtp)
+                    && let Poll::Ready(item) = udp_sockets.poll_reordered(cx, i)
+                {
+                    return Poll::Ready(Some(Ok(item)));
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
-                Poll::Pending => {}
+                let socket = match channel_type {
+                    ChannelType::Rtcp => &udp_sockets.rtcp,
+                    ChannelType::Rtp => &udp_sockets.rtp,
+                };
+                let body_pos = udp_sockets.read_buf.end();
+                let n = match Self::poll_udp_recv(
+                    socket,
+                    cx,
+                    &mut udp_sockets.read_buf,
+                    conn_ctx,
+                    stream_ctx,
+                ) {
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
+                    Poll::Pending => break,
+                };
+                udp_sockets.received(usize::from(n));
+                let pkt_ctx = crate::PacketContext(crate::PacketContextInner::Udp {
+                    received: Instant::now(),
+                    received_wall: crate::WallTime::now(),
+                });
+                if matches!(channel_type, ChannelType::Rtp)
+                    && let Some(reorder) = &mut udp_sockets.reorder
+                {
+                    let split = udp_sockets.read_buf.split(body_pos, usize::from(n));
+                    // An invalid one is left for `validate_item` to report.
+                    if let Ok((header, _)) = crate::rtp::PacketHeader::validate(split)
+                        && !reorder.arrived(header.sequence_number())
+                    {
+                        reorder.hold(
+                            header.sequence_number(),
+                            pkt_ctx,
+                            split.to_owned().to_vec(),
+                            tokio::time::Instant::now(),
+                        );
+                        continue;
+                    }
+                }
+                return Poll::Ready(Some(Ok(StreamItem {
+                    pkt_ctx,
+                    stream_i: i,
+                    channel_type,
+                    body_pos,
+                    body_len: n,
+                })));
             }
         }
         Poll::Pending
