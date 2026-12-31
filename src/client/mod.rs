@@ -686,10 +686,45 @@ impl std::str::FromStr for Transport {
 #[non_exhaustive]
 pub struct TcpTransportOptions;
 
-/// Per-stream UDP transport options (placeholder for future expansion).
+/// Per-stream UDP transport options.
 #[derive(Clone, Default, Debug)]
 #[non_exhaustive]
-pub struct UdpTransportOptions;
+pub struct UdpTransportOptions {
+    recv_buffer_size: Option<usize>,
+}
+
+impl UdpTransportOptions {
+    /// Asks the operating system for a receive buffer of at least `bytes` for the
+    /// stream's RTP socket.
+    ///
+    /// The packets of a large frame arrive in a burst; those that don't fit in
+    /// the buffer are lost. The default is the system's (64 KiB on Windows).
+    /// The system may grant less, e.g. `net.core.rmem_max` on Linux; what it
+    /// granted is logged at debug level.
+    pub fn recv_buffer_size(mut self, bytes: usize) -> Self {
+        self.recv_buffer_size = Some(bytes);
+        self
+    }
+
+    fn apply(&self, rtp_socket: &UdpSocket) -> Result<(), std::io::Error> {
+        let Some(mut bytes) = self.recv_buffer_size else {
+            return Ok(());
+        };
+        let socket = socket2::SockRef::from(rtp_socket);
+        let default = socket.recv_buffer_size()?;
+        // Linux and Windows cut a size that is too large; macOS and the BSDs
+        // refuse it.
+        while bytes > default && socket.set_recv_buffer_size(bytes).is_err() {
+            bytes /= 2;
+        }
+        debug!(
+            "RTP socket's receive buffer: {} bytes, {:?} requested",
+            socket.recv_buffer_size()?,
+            self.recv_buffer_size
+        );
+        Ok(())
+    }
+}
 
 impl SessionOptions {
     /// Uses the given credentials when/if the server requests digest authentication.
@@ -1877,11 +1912,14 @@ impl Session<Described> {
                 *inner.flags |= SessionFlag::TcpStreams as u8;
                 None
             }
-            Transport::Udp(_) => {
+            Transport::Udp(ref udp_options) => {
                 // Bind an ephemeral UDP port on the same local address used to connect
                 // to the RTSP server.
                 let local_ip = conn.inner.ctx().local_addr.ip();
                 let pair = crate::tokio::UdpPair::for_ip(local_ip)
+                    .map_err(|e| wrap!(ErrorInt::Internal(e.into())))?;
+                udp_options
+                    .apply(&pair.rtp_socket)
                     .map_err(|e| wrap!(ErrorInt::Internal(e.into())))?;
                 headers.insert(
                     msg::HeaderName::TRANSPORT,
@@ -3725,6 +3763,48 @@ mod tests {
             ))
         })
         .await
+    }
+
+    /// A size no system grants gets what the system allows, not an error, and
+    /// one below the default leaves that as it is.
+    #[tokio::test]
+    async fn udp_recv_buffer_of_any_size() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let size = || socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
+        let default = size();
+        for bytes in [1, 1 << 30] {
+            UdpTransportOptions::default()
+                .recv_buffer_size(bytes)
+                .apply(&socket)
+                .unwrap();
+            assert!(size() >= default);
+        }
+    }
+
+    /// A frame's burst that is more than the default buffer holds (on Windows
+    /// and Linux) arrives whole with a larger one.
+    #[tokio::test]
+    async fn udp_recv_buffer_holds_a_burst() {
+        const PACKETS: usize = 150;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        UdpTransportOptions::default()
+            .recv_buffer_size(4 << 20)
+            .apply(&socket)
+            .unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..PACKETS {
+            sender
+                .send_to(&[0; 1400], socket.local_addr().unwrap())
+                .unwrap();
+        }
+        let mut buf = [0; 1500];
+        let mut received = 0;
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), socket.recv(&mut buf)).await
+        {
+            received += 1;
+        }
+        assert_eq!(received, PACKETS);
     }
 
     #[tokio::test]
