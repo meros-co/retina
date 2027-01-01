@@ -521,50 +521,64 @@ struct UdpPair {
 }
 
 impl UdpPair {
+    const MAX_TRIES: usize = 10;
+
     fn for_ip(ip_addr: IpAddr) -> Result<Self, std::io::Error> {
-        const MAX_TRIES: usize = 10;
+        Self::for_ip_with(ip_addr, UdpSocket::bind::<SocketAddr>)
+    }
+
+    /// Implementation of [`Self::for_ip`], with a replaceable `bind` for tests.
+    fn for_ip_with(
+        ip_addr: IpAddr,
+        mut bind: impl FnMut(SocketAddr) -> Result<UdpSocket, std::io::Error>,
+    ) -> Result<Self, std::io::Error> {
         const ALLOWED_RTP_RANGE: Range<u16> = 5000..65000; // stolen from ffmpeg's defaults.
         let mut rng = rand::thread_rng();
-        for i in 0..MAX_TRIES {
+        let mut try_i = 1;
+        loop {
             let rtp_port = rng.gen_range(ALLOWED_RTP_RANGE) & !0b1;
             debug_assert!(ALLOWED_RTP_RANGE.contains(&rtp_port));
             let rtp_addr = SocketAddr::new(ip_addr, rtp_port);
-            let rtp_socket = match UdpSocket::bind(rtp_addr) {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                    trace!(
-                        "Try {}/{}: unable to bind RTP addr {:?}",
-                        i, MAX_TRIES, rtp_addr
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
             let rtcp_addr = SocketAddr::new(ip_addr, rtp_port + 1);
-            let rtcp_socket = match UdpSocket::bind(rtcp_addr) {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                    trace!(
-                        "Try {}/{}: unable to bind RTCP addr {:?}",
-                        i, MAX_TRIES, rtcp_addr
-                    );
-                    continue;
-                }
-                Err(e) => return Err(e),
+            let (what, addr, e) = match bind(rtp_addr) {
+                Ok(rtp_socket) => match bind(rtcp_addr) {
+                    Ok(rtcp_socket) => {
+                        return Ok(Self {
+                            rtp_port,
+                            rtp_socket,
+                            rtcp_socket,
+                        });
+                    }
+                    Err(e) => ("RTCP", rtcp_addr, e),
+                },
+                Err(e) => ("RTP", rtp_addr, e),
             };
-            return Ok(Self {
-                rtp_port,
-                rtp_socket,
-                rtcp_socket,
-            });
+            trace!(
+                "Try {try_i}/{}: unable to bind {what} addr {addr:?}: {e}",
+                Self::MAX_TRIES
+            );
+            // Windows returns `PermissionDenied` rather than `AddrInUse` for a
+            // port in one of its excluded ranges or in exclusive use.
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+            ) {
+                return Err(e);
+            }
+            if try_i == Self::MAX_TRIES {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Unable to find even/odd pair in {ip_addr}:{}..{} after {} tries; \
+                         last error: {e}",
+                        ALLOWED_RTP_RANGE.start,
+                        ALLOWED_RTP_RANGE.end,
+                        Self::MAX_TRIES
+                    ),
+                ));
+            }
+            try_i += 1;
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!(
-                "Unable to find even/odd pair in {}:{}..{} after {} tries",
-                ip_addr, ALLOWED_RTP_RANGE.start, ALLOWED_RTP_RANGE.end, MAX_TRIES
-            ),
-        ))
     }
 }
 
@@ -594,6 +608,50 @@ mod test {
     fn local_udp_pair() {
         // Just test that it succeeds.
         UdpPair::for_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+    }
+
+    /// Runs `UdpPair::for_ip_with`, failing each bind call (counted from 0) for
+    /// which `fail` returns an error. Returns the result and the number of calls.
+    fn udp_pair_with_failures(
+        fail: impl Fn(usize) -> Option<std::io::ErrorKind>,
+    ) -> (Result<UdpPair, std::io::Error>, usize) {
+        let mut calls = 0;
+        let result = UdpPair::for_ip_with(IpAddr::V4(Ipv4Addr::LOCALHOST), |_| {
+            let fail = fail(calls);
+            calls += 1;
+            match fail {
+                Some(kind) => Err(kind.into()),
+                // Any free port will do.
+                None => UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)),
+            }
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn udp_pair_tries_another_port() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::AddrInUse, ErrorKind::PermissionDenied] {
+            // The first RTP port fails, then the second try's RTCP port.
+            let (result, calls) =
+                udp_pair_with_failures(|call| matches!(call, 0 | 2).then_some(kind));
+            assert!(result.is_ok(), "{kind:?}");
+            assert_eq!(calls, 5, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn udp_pair_gives_up() {
+        use std::io::ErrorKind;
+        for (kind, expected_calls) in [
+            (ErrorKind::AddrInUse, UdpPair::MAX_TRIES),
+            (ErrorKind::PermissionDenied, UdpPair::MAX_TRIES),
+            (ErrorKind::AddrNotAvailable, 1),
+        ] {
+            let (result, calls) = udp_pair_with_failures(|_| Some(kind));
+            assert_eq!(result.err().unwrap().kind(), kind);
+            assert_eq!(calls, expected_calls, "{kind:?}");
+        }
     }
 
     #[test]
