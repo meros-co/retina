@@ -1212,6 +1212,18 @@ impl Stream {
         self.depacketizer.as_ref().ok().and_then(|d| d.parameters())
     }
 
+    /// Returns how many of this stream's RTP packets have been found missing so far.
+    ///
+    /// Unlike the `loss` of a [`CodecItem`], this includes those missing from
+    /// frames that are left out because of the loss, so it goes up even when no
+    /// frame is whole.
+    pub fn lost_rtp_packets(&self) -> u64 {
+        match &self.state {
+            StreamState::Playing { rtp_handler, .. } => rtp_handler.lost_rtp_packets(),
+            _ => 0,
+        }
+    }
+
     /// Returns a context for this stream, if it has been set up.
     pub fn ctx(&self) -> Option<&StreamContext> {
         match &self.state {

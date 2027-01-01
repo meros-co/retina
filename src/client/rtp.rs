@@ -78,6 +78,9 @@ pub struct InorderParser {
     /// Total RTP packets seen in this stream.
     seen_rtp_packets: u64,
 
+    /// Total RTP packets missing from this stream: the sum of each packet's `loss`.
+    lost_rtp_packets: u64,
+
     /// Total RTCP packets seen in this stream.
     seen_rtcp_packets: u64,
 
@@ -129,6 +132,7 @@ impl InorderParser {
             }),
             payload_type,
             seen_rtp_packets: 0,
+            lost_rtp_packets: 0,
             seen_rtcp_packets: 0,
             unknown_rtcp_session,
             seen_unknown_rtcp_session: false,
@@ -256,7 +260,13 @@ impl InorderParser {
             next: sequence_number.wrapping_add(1),
         });
         self.seen_rtp_packets += 1;
+        self.lost_rtp_packets += u64::from(loss);
         Ok(Some((timestamp, loss)))
+    }
+
+    /// Returns the total RTP packets missing from this stream so far.
+    pub(crate) fn lost_rtp_packets(&self) -> u64 {
+        self.lost_rtp_packets
     }
 
     /// Formats an error description for a failed [`PacketHeader::validate`].
@@ -598,6 +608,24 @@ mod tests {
         ) {
             Ok(None) => {}
             o => panic!("unexpected packet 2 result: {o:#?}"),
+        }
+    }
+
+    #[test]
+    fn lost_packets_are_counted() {
+        let mut timeline = Timeline::new(None, 90_000, None).unwrap();
+        let mut parser = InorderParser::new(None, None, 96, UnknownRtcpSsrcPolicy::Default);
+        // (A late packet is skipped, and stays counted.)
+        for (seq, taken, lost) in [
+            (0xfffe, true, 0),
+            (0xffff, true, 0),
+            (2, true, 2),
+            (1, false, 2),
+            (3, true, 2),
+            (8, true, 6),
+        ] {
+            let got = push_rtp(&mut parser, &mut timeline, seq, 96, 1).unwrap();
+            assert_eq!((got, parser.lost_rtp_packets()), (taken, lost), "{seq}");
         }
     }
 
