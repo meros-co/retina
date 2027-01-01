@@ -6,6 +6,8 @@
 *   H.265: reject an SPS or PPS whose scaling list data has an invalid
     `scaling_list_delta_coef`, rather than ignoring the error and parsing the
     rest of the set from the wrong position.
+*   on Windows, don't end a session that uses UDP when one of the server's UDP
+    ports is closed, matching the behavior on other platforms.
 
 ## `v0.4.23` (2026-12-28)
 

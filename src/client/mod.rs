@@ -2786,8 +2786,8 @@ impl Session<Playing> {
 
     /// Polls a UDP socket, reading into `read_buf`'s spare capacity via
     /// vectored I/O (`socket2::SockRef::recv_vectored`). Handles spurious
-    /// readiness, `ConnectionRefused` (from firewall hole-punching), and
-    /// wraps I/O errors.
+    /// readiness, `ConnectionRefused` or on Windows `ConnectionReset` (from
+    /// firewall hole-punching), and wraps I/O errors.
     ///
     /// On success, returns the byte count. The caller must call `advance_end`
     /// or the data will be overwritten on next call.
@@ -2856,11 +2856,17 @@ impl Session<Playing> {
                     // to wait for actual readiness.
                     continue;
                 }
-                Err(source) if source.kind() == io::ErrorKind::ConnectionRefused => {
+                Err(source)
+                    if matches!(
+                        source.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
                     // The packets sent by `punch_firewall_hole` can elicit a
                     // 'destination unreachable' ICMP response from the server,
-                    // which gets turned into a 'connection refused' error.
-                    debug!("Ignoring UDP connection refused error");
+                    // which gets turned into a 'connection refused' error, or
+                    // on Windows a 'connection reset' error.
+                    debug!("Ignoring UDP error: {source}");
                     continue;
                 }
                 Err(source) => {
@@ -3730,6 +3736,18 @@ mod tests {
     #[tokio::test]
     async fn udp_recv_pending_when_idle() {
         let (a, _b) = udp_socketpair().await;
+        let mut read_buf = crate::buf::MarkBuf::new(128 * 1024);
+        assert!(poll_udp_recv_once(&a, &mut read_buf).await.is_pending());
+    }
+
+    /// Tests that an ICMP 'destination unreachable' response to a sent packet
+    /// isn't returned as an error.
+    #[tokio::test]
+    async fn udp_recv_ignores_closed_peer_port() {
+        let (a, b) = udp_socketpair().await;
+        drop(b);
+        a.send(b"hello world").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let mut read_buf = crate::buf::MarkBuf::new(128 * 1024);
         assert!(poll_udp_recv_once(&a, &mut read_buf).await.is_pending());
     }
