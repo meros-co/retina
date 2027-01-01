@@ -6,6 +6,9 @@
 *   H.265: reject an SPS or PPS whose scaling list data has an invalid
     `scaling_list_delta_coef`, rather than ignoring the error and parsing the
     rest of the set from the wrong position.
+*   add `UdpTransportOptions::recv_buffer_size` to request a larger receive
+    buffer for a stream's RTP socket, so that it can hold the burst of packets
+    of a large frame.
 
 ## `v0.4.23` (2026-12-28)
 
